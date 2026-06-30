@@ -59,6 +59,63 @@ def test_download_rtk_skips_verify_for_non_native_target(monkeypatch, tmp_path: 
     subprocess_run.assert_not_called()
 
 
+def test_patch_settings_json_rtk_path_replaces_bare_rtk(tmp_path: Path) -> None:
+    """Bare ``rtk`` hook commands in settings.json are rewritten to the absolute path."""
+    settings = tmp_path / "settings.json"
+    settings.write_text(
+        """{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [{"type": "command", "command": "rtk hook claude"}]
+      }
+    ]
+  }
+}
+""",
+        encoding="utf-8",
+    )
+    rtk_path = tmp_path / ".headroom" / "bin" / "rtk"
+
+    patched = installer._patch_settings_json_rtk_path(rtk_path, settings_path=settings)
+
+    assert patched is True
+    import json
+
+    data = json.loads(settings.read_text())
+    cmd = data["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+    assert str(rtk_path) in cmd
+    assert not cmd.startswith("rtk ")
+
+
+def test_patch_settings_json_rtk_path_leaves_absolute_path_untouched(tmp_path: Path) -> None:
+    """Hook commands that already use an absolute path are not modified."""
+    rtk_path = tmp_path / ".headroom" / "bin" / "rtk"
+    original_cmd = f"{rtk_path} hook claude"
+    settings = tmp_path / "settings.json"
+    settings.write_text(
+        f'{{"hooks": {{"PreToolUse": [{{"matcher": "Bash", "hooks": [{{"type": "command", "command": "{original_cmd}"}}]}}]}}}}',
+        encoding="utf-8",
+    )
+
+    patched = installer._patch_settings_json_rtk_path(rtk_path, settings_path=settings)
+
+    assert patched is False
+    import json
+
+    data = json.loads(settings.read_text())
+    assert data["hooks"]["PreToolUse"][0]["hooks"][0]["command"] == original_cmd
+
+
+def test_patch_settings_json_rtk_path_no_op_when_file_missing(tmp_path: Path) -> None:
+    """Missing settings.json is handled gracefully — returns False, no error."""
+    rtk_path = tmp_path / "rtk"
+    missing = tmp_path / "nonexistent" / "settings.json"
+
+    assert installer._patch_settings_json_rtk_path(rtk_path, settings_path=missing) is False
+
+
 def test_register_claude_hooks_survives_forked_daemon(tmp_path: Path) -> None:
     """rtk init that exits fast but leaves a child holding stdout must not hang.
 

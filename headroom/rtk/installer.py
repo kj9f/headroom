@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import io
+import json
 import logging
 import os
 import platform
+import re
+import shlex
 import stat
 import subprocess
 import tarfile
@@ -196,6 +199,7 @@ def register_claude_hooks(rtk_path: Path | None = None) -> bool:
                 return False
             if result.returncode == 0:
                 logger.info("rtk hooks registered in Claude Code")
+                _patch_settings_json_rtk_path(rtk_path)
                 return True
             out.seek(0)
             logger.warning("rtk init failed: %s", out.read().strip())
@@ -203,6 +207,79 @@ def register_claude_hooks(rtk_path: Path | None = None) -> bool:
     except Exception as e:
         logger.warning("Failed to register rtk hooks: %s", e)
         return False
+
+
+def _patch_settings_json_rtk_path(
+    rtk_path: Path,
+    settings_path: Path | None = None,
+) -> bool:
+    """Rewrite bare ``rtk`` tokens in Claude Code settings.json hook commands
+    to the absolute path of the rtk binary.
+
+    ``rtk init --global --auto-patch`` writes hook commands such as
+    ``rtk hook claude`` directly into ``~/.claude/settings.json``.  Claude
+    Code executes hooks via ``/bin/sh``, which does not inherit the user's
+    login-shell PATH.  Because Headroom installs rtk to ``~/.headroom/bin/``
+    — a directory that is typically absent from ``/bin/sh``'s minimal PATH —
+    the bare ``rtk`` lookup fails and every hook invocation logs:
+
+        Failed with non-blocking status code: /bin/sh: rtk: command not found
+
+    This function rewrites every affected hook command in settings.json so
+    that ``rtk`` is resolved to its absolute path, making the hook work
+    regardless of how Claude Code launches the subprocess.
+
+    The rewrite is idempotent: only bare ``rtk`` tokens (at the start of a
+    command string) are replaced; commands that already contain an absolute
+    path are left untouched.
+
+    Returns True if settings.json was modified.
+    """
+    if settings_path is None:
+        settings_path = Path.home() / ".claude" / "settings.json"
+
+    if not settings_path.exists():
+        return False
+
+    try:
+        content = settings_path.read_text(encoding="utf-8")
+        data = json.loads(content)
+    except Exception as exc:
+        logger.debug("Could not read %s for rtk path patching: %s", settings_path, exc)
+        return False
+
+    quoted = shlex.quote(str(rtk_path))
+    # Match a bare `rtk` at the very start of the command string, followed by
+    # whitespace or end-of-string.  This avoids touching already-absolute paths
+    # like `/Users/alice/.headroom/bin/rtk` or compound names like `rtkfoo`.
+    _bare_rtk = re.compile(r"^rtk(?=\s|$)")
+
+    modified = False
+    for event_hooks in data.get("hooks", {}).values():
+        for entry in event_hooks:
+            for hook in entry.get("hooks", []):
+                cmd = hook.get("command", "")
+                new_cmd = _bare_rtk.sub(quoted, cmd)
+                if new_cmd != cmd:
+                    hook["command"] = new_cmd
+                    modified = True
+
+    if modified:
+        try:
+            settings_path.write_text(
+                json.dumps(data, indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+            logger.info(
+                "Patched rtk hook path in %s to use absolute path %s",
+                settings_path,
+                rtk_path,
+            )
+        except Exception as exc:
+            logger.warning("Could not write patched settings.json: %s", exc)
+            return False
+
+    return modified
 
 
 def ensure_rtk(version: str | None = None) -> Path | None:
